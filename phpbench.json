@@ -1,0 +1,14 @@
+{
+    "$schema": "./vendor/phpbench/phpbench/phpbench.schema.json",
+    "runner.bootstrap": "vendor/autoload.php",
+    "runner.path": "performance/benchmarks",
+    "runner.retry_threshold": 5,
+    "runner.php_config": {
+        "opcache.enable": 1,
+        "opcache.enable_cli": 1,
+        "opcache.validate_timestamps": 1,
+        "opcache.revalidate_freq": 0,
+        "opcache.file_update_protection": 0,
+        "opcache.jit": "disable"
+    }
+}
