@@ -1,0 +1,162 @@
+<?php
+
+namespace Keepsuit\Liquid\Support;
+
+use Keepsuit\Liquid\Attributes\Cache;
+use Keepsuit\Liquid\Attributes\DropDynamicProperties;
+use Keepsuit\Liquid\Attributes\Hidden;
+use Keepsuit\Liquid\Drop;
+use ReflectionClass;
+use ReflectionMethod;
+use ReflectionProperty;
+use Traversable;
+
+/**
+ * @internal
+ */
+final class DropMetadata
+{
+    private const CACHE_LIMIT = 512;
+
+    /**
+     * @var array<string,mixed>
+     */
+    protected static array $cache = [];
+
+    protected static array $dropBaseMethods;
+
+    /** @var array<string,list<string>> */
+    private array $possibleNames = [];
+
+    /** @var array<string,DropMemberResolution|null>
+     */
+    private array $staticResolution = [];
+
+    public function __construct(
+        /** @var list<string> */
+        public readonly array $invokableMethods = [],
+        /** @var list<string> */
+        public readonly array $cacheableMethods = [],
+        /** @var list<string> */
+        public readonly array $properties = [],
+        /** @var list<string> */
+        public readonly array $dynamicProperties = [],
+    ) {}
+
+    /**
+     * @return list<string>
+     */
+    public function possibleNames(string $name): array
+    {
+        if (isset($this->possibleNames[$name])) {
+            return $this->possibleNames[$name];
+        }
+        $result = array_values(array_unique([
+            $name,
+            Str::camel($name),
+            Str::snake($name),
+        ]));
+        if (strlen($name) <= 256 && count($this->possibleNames) < self::CACHE_LIMIT) {
+            $this->possibleNames[$name] = $result;
+        }
+
+        return $result;
+    }
+
+    public function resolveStaticMember(string $name): ?DropMemberResolution
+    {
+        if (array_key_exists($name, $this->staticResolution)) {
+            return $this->staticResolution[$name];
+        }
+
+        $possibleNames = $this->possibleNames($name);
+
+        foreach ($possibleNames as $propertyName) {
+            if (in_array($propertyName, $this->properties, true)) {
+                return $this->remember($name, DropMemberResolution::property($propertyName));
+            }
+        }
+
+        foreach ($possibleNames as $methodName) {
+            if (in_array($methodName, $this->invokableMethods, true)) {
+                return $this->remember($name, DropMemberResolution::method(
+                    $methodName,
+                    in_array($methodName, $this->cacheableMethods, true)
+                ));
+            }
+        }
+
+        return $this->remember($name, null);
+    }
+
+    private function remember(string $name, ?DropMemberResolution $resolution): ?DropMemberResolution
+    {
+        if (strlen($name) <= 256 && count($this->staticResolution) < self::CACHE_LIMIT) {
+            $this->staticResolution[$name] = $resolution;
+        }
+
+        return $resolution;
+    }
+
+    public static function init(Drop $drop): DropMetadata
+    {
+        if (isset(self::$cache[get_class($drop)])) {
+            return self::$cache[get_class($drop)];
+        }
+
+        self::$dropBaseMethods ??= array_map(
+            fn (ReflectionMethod $method) => $method->getName(),
+            (new ReflectionClass(Drop::class))->getMethods(ReflectionMethod::IS_PUBLIC)
+        );
+
+        $blacklist = self::$dropBaseMethods;
+
+        if ($drop instanceof Traversable) {
+            $blacklist = [...$blacklist, 'current', 'next', 'key', 'valid', 'rewind'];
+        }
+
+        $classReflection = new ReflectionClass($drop);
+
+        $publicMethods = array_filter(
+            $classReflection->getMethods(ReflectionMethod::IS_PUBLIC),
+            fn (ReflectionMethod $method) => ! $method->isStatic()
+                && $method->getAttributes(Hidden::class) === []
+                && ! in_array($method->getName(), $blacklist)
+                && ! str_starts_with($method->getName(), '__')
+                && $method->getNumberOfParameters() === 0
+        );
+
+        $invokableMethods = array_map(
+            fn (ReflectionMethod $method) => $method->getName(),
+            $publicMethods
+        );
+
+        $cacheableMethods = array_map(
+            fn (ReflectionMethod $method) => $method->getName(),
+            array_filter(
+                $publicMethods,
+                fn (ReflectionMethod $method) => $method->getAttributes(Cache::class) !== []
+            )
+        );
+
+        $publicProperties = array_map(
+            fn (ReflectionProperty $property) => $property->getName(),
+            array_filter(
+                $classReflection->getProperties(ReflectionProperty::IS_PUBLIC),
+                fn (ReflectionProperty $property) => $property->getAttributes(Hidden::class) === []
+            )
+        );
+
+        $dynamicProperties = array_unique(array_merge(...array_map(fn (\ReflectionAttribute $attribute) => $attribute->getArguments()[0], [
+            ...$classReflection->getAttributes(DropDynamicProperties::class),
+            ...$classReflection->getMethod('liquidMethodMissing')->getAttributes(DropDynamicProperties::class) ?? [],
+        ])));
+
+        return self::$cache[get_class($drop)] = new DropMetadata(
+            invokableMethods: array_values($invokableMethods),
+            cacheableMethods: array_values($cacheableMethods),
+            properties: array_values($publicProperties),
+            dynamicProperties: array_values($dynamicProperties),
+        );
+    }
+}
