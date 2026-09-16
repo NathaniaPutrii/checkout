@@ -1,0 +1,217 @@
+<?php
+
+namespace Keepsuit\Liquid\Tags;
+
+use Keepsuit\Liquid\Compiler\CompilerContext;
+use Keepsuit\Liquid\Condition\Condition;
+use Keepsuit\Liquid\Condition\ElseCondition;
+use Keepsuit\Liquid\Contracts\CanBeCompiled;
+use Keepsuit\Liquid\Contracts\CanBeStreamed;
+use Keepsuit\Liquid\Exceptions\SyntaxException;
+use Keepsuit\Liquid\Nodes\BodyNode;
+use Keepsuit\Liquid\Parse\ExpressionParser;
+use Keepsuit\Liquid\Parse\TagParseContext;
+use Keepsuit\Liquid\Parse\TokenType;
+use Keepsuit\Liquid\Render\RenderContext;
+use Keepsuit\Liquid\TagBlock;
+
+/**
+ * @phpstan-import-type Expression from ExpressionParser
+ */
+class CaseTag extends TagBlock implements CanBeCompiled, CanBeStreamed
+{
+    /** @var Condition[] */
+    protected array $conditions = [];
+
+    protected bool $hasElse = false;
+
+    /**
+     * @var Expression
+     */
+    protected mixed $left = null;
+
+    public static function tagName(): string
+    {
+        return 'case';
+    }
+
+    public function parse(TagParseContext $context): static
+    {
+        try {
+            if ($context->tag === 'case') {
+                $this->left = $context->params->expression();
+                $context->params->assertEnd();
+            } else {
+                $this->conditions[] = $this->mapBodySectionToCondition($context);
+            }
+        } catch (SyntaxException $e) {
+            throw SyntaxException::tagSyntaxException(static::tagName(), match ($context->tag) {
+                'case' => 'case <expression>',
+                'when' => 'when <expression> [, <expression>...]',
+                'else' => 'else',
+                default => ''
+            }, $e);
+        }
+
+        return $this;
+    }
+
+    public function render(RenderContext $context): string
+    {
+        $matched = false;
+        $output = '';
+        foreach ($this->conditions as $condition) {
+            if ($condition->else()) {
+                if (! $matched) {
+                    $context->resourceLimits->append($output, $condition->body?->render($context) ?? '');
+                }
+                break;
+            }
+
+            if ($condition->evaluate($context)) {
+                $matched = true;
+                $context->resourceLimits->append($output, $condition->body?->render($context) ?? '');
+                if ($context->hasInterrupt()) {
+                    break;
+                }
+            }
+        }
+
+        return $output;
+    }
+
+    /**
+     * @return \Generator<string>
+     */
+    public function stream(RenderContext $context): \Generator
+    {
+        $matched = false;
+        foreach ($this->conditions as $condition) {
+            if ($condition->else() ? $matched : ! $condition->evaluate($context)) {
+                continue;
+            }
+
+            $matched = true;
+            if ($condition->body !== null) {
+                yield from $condition->body->stream($context);
+            }
+
+            if ($context->hasInterrupt() || $condition->else()) {
+                return;
+            }
+        }
+    }
+
+    public function compile(CompilerContext $context): void
+    {
+        $matched = $context->temporaryVariable();
+        $context->write($matched.' = false;');
+        $context->write('do {')->indent();
+        foreach ($this->conditions as $condition) {
+            $isElse = $condition->else();
+            $expression = $isElse ? '! '.$matched : $context->writeConditionExpression($condition);
+            $context->write('if ('.$expression.') {');
+            $context->indent();
+            $context->write($matched.' = true;');
+
+            if ($condition->body !== null) {
+                $context->compileBody($condition->body);
+            }
+
+            $context->outdent()->write('}');
+            $context->write('if ($context->hasInterrupt()) { break; }');
+
+            if ($isElse) {
+                break;
+            }
+        }
+        $context->outdent()->write('} while (false);');
+    }
+
+    public function children(): array
+    {
+        return array_filter(
+            array_map(fn (Condition $block) => $block->body, $this->conditions),
+            fn (?BodyNode $block) => $block !== null
+        );
+    }
+
+    public function parseTreeVisitorChildren(): array
+    {
+        return [$this->left, ...$this->conditions];
+    }
+
+    public function blank(): bool
+    {
+        foreach ($this->conditions as $condition) {
+            if (! $condition->body?->blank()) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @throws SyntaxException
+     */
+    protected function mapBodySectionToCondition(TagParseContext $bodySection): Condition
+    {
+        if ($this->hasElse) {
+            throw new SyntaxException($bodySection->tag === 'else' ? 'A case block can only contain one else tag' : 'A when tag cannot follow an else tag');
+        }
+
+        $condition = match ($bodySection->tag) {
+            'when' => $this->recordWhenCondition($bodySection),
+            'else' => $this->recordElseCondition($bodySection),
+            default => throw new SyntaxException('Unknown tag '.$bodySection->tag)
+        };
+
+        if ($bodySection->body?->blank()) {
+            $bodySection->body->removeBlankStrings();
+        }
+
+        $condition->body($bodySection->body);
+
+        $bodySection->params->assertEnd();
+
+        $this->hasElse = $bodySection->tag === 'else';
+
+        return $condition;
+    }
+
+    /**
+     * @throws SyntaxException
+     */
+    protected function recordWhenCondition(TagParseContext $bodySection): Condition
+    {
+        if ($bodySection->params->isEnd()) {
+            throw SyntaxException::unexpectedEndOfTemplate();
+        }
+
+        $condition = new Condition($this->left, '==', $bodySection->params->expression());
+
+        if ($bodySection->params->idOrFalse('or') || $bodySection->params->consumeOrFalse(TokenType::Comma)) {
+            $condition->or($this->recordWhenCondition($bodySection));
+        }
+
+        $bodySection->params->assertEnd();
+
+        return $condition;
+    }
+
+    /**
+     * @throws SyntaxException
+     */
+    protected function recordElseCondition(TagParseContext $bodySection): Condition
+    {
+        $bodySection->params->assertEnd();
+
+        return new ElseCondition;
+    }
+
+    public function isSubTag(string $tagName): bool
+    {
+        return in_array($tagName, ['when', 'else'], true);
+    }
+}
